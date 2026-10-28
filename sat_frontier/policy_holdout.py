@@ -1,172 +1,163 @@
-"""One-shot preregistered holdout evaluation campaign; fail-closed guards."""
+"""One-shot, locally guarded fixed policy holdout. See preregistration."""
+import argparse
 import csv
-import hashlib
 import json
 import os
+from pathlib import Path
 import platform
-import shutil
+import re
 import subprocess
 import sys
-from pathlib import Path
 
-from .core import oracle, validate_policy
+from .core import oracle
 from .generate import generate
-from .holdout_guard import (
-    check_overlap,
-    prior_instance_hashes,
-    reserve_once,
-    verify_train_freeze,
-)
-from .policy_train import isolated, sha, summarize
+from .holdout_analysis import summarize
+from .holdout_guard import ROOT, check_overlap, digest, prior_instance_hashes, reserve_once, verify_train_freeze, _fsync_dir
+from .policy_train import isolated
 
-ROOT = Path(__file__).resolve().parent.parent
-CONFIG = ROOT / 'configs/policy-holdout-v02.json'
-PREREG = ROOT / 'docs/POLICY_HOLDOUT_PREREGISTRATION.md'
-RESERVATION = ROOT / 'evidence/policy-holdout-v02-consumed'
-OUT = ROOT / 'evidence/policy-holdout-v02'
-CONFIG_SHA256 = 'fbe1a80bbbd26b03a66318ed6edcf73cfd7a7eb153a96da5ebf6e202b69ddcde'
-PREREG_SHA256 = 'fa5ac9ca2d135d85779c6adbc7950718780c4070b50447eddbe644a3b8a0a14d'
+CONFIG = 'configs/policy-holdout-v02.json'
+PREREG = 'docs/POLICY_HOLDOUT_V02_PREREG.json'
+OUT = ROOT / 'evidence/policy-holdout-v02-consumed'
+FIXED = {'split': 'policy-holdout-v02', 'families': ['random', 'planted', 'disconnected', 'contradictory'],
+         'n': 12, 'ratio': 4, 'seeds': list(range(30001, 30031)), 'repeats': 5,
+         'seconds': 0.5, 'max_nodes': 25, 'cache_limit': 10000,
+         'bootstrap_seed': 91309, 'bootstrap_samples': 2000}
+
+
+def source_paths(root):
+    return sorted([str(p.relative_to(root)) for p in (root / 'sat_frontier').glob('*.py')] +
+                  [CONFIG, 'verify_policy_holdout.py', 'verify_policy_evidence.py', 'pyproject.toml',
+                   'configs/policy-train-v02.json', 'docs/POLICY_PREREGISTRATION.md',
+                   'tests/test_policy_holdout.py', 'tests/test_holdout_guard.py',
+                   'docs/POLICY_HOLDOUT_V02_PROTOCOL.md'])
+
+
+def git_bytes(root, *args):
+    return subprocess.run(['git', *args], cwd=root, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE).stdout
+
+
+def preflight(root, commit):
+    root = Path(root).resolve()
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('full preregistration commit required')
+    if git_bytes(root, 'rev-parse', 'HEAD').decode().strip() != commit:
+        raise ValueError('HEAD does not match preregistration commit')
+    raw = (root / PREREG).read_bytes()
+    if raw != git_bytes(root, 'show', commit + ':' + PREREG):
+        raise ValueError('preregistration not identical to committed bytes')
+    reg = json.loads(raw)
+    if set(reg['source_sha256']) != set(source_paths(root)):
+        raise ValueError('source inventory mismatch')
+    for name, expected in reg['source_sha256'].items():
+        data = (root / name).read_bytes()
+        if digest(data) != expected or data != git_bytes(root, 'show', commit + ':' + name):
+            raise ValueError('source mismatch: ' + name)
+    cfg = json.loads((root / CONFIG).read_bytes())
+    if cfg != FIXED or reg['config'] != cfg:
+        raise ValueError('configuration differs from declared campaign')
+    prior = prior_instance_hashes(root / 'evidence')
+    if digest(('\n'.join(sorted(prior)) + '\n').encode()) != reg['prior_unique_cnf_hashes_sha256'] or len(prior) != reg['prior_unique_cnf_count']:
+        raise ValueError('prior CNF inventory mismatch')
+    winner = verify_train_freeze()
+    if reg['winner'] != winner or reg['expected_runs'] != 1200:
+        raise ValueError('winner or campaign size mismatch')
+    return cfg, winner, prior, digest(raw)
+
+
+def write_new(path, data):
+    with path.open('xb') as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _fsync_dir(path.parent)
+
+
+def durable_line(handle, line):
+    handle.write(line)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def run_reserved(out, cfg, winner, prior, commit, prereg_hash, executor=isolated):
+    """Run only after reservation; arguments allow isolated, non-holdout tests."""
+    out = Path(out)
+    instances = out / 'instances'
+    instances.mkdir()
+    _fsync_dir(out)
+    meta = {'status': 'running', 'preregistration_commit': commit, 'preregistration_sha256': prereg_hash,
+            'python': sys.version, 'platform': platform.platform(),
+            'load_at_start': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
+            'cpu_affinity': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
+            'execution': 'sequential spawned CPU workers, no warm-up, no GPU',
+            'rss': 'Linux worker ru_maxrss KiB includes inherited/startup high-water floor; null if unavailable'}
+    write_new(out / 'metadata.json', (json.dumps(meta, sort_keys=True, indent=2) + '\n').encode())
+    write_new(out / 'config.json', (json.dumps(cfg, sort_keys=True, indent=2) + '\n').encode())
+    rows = []
+    prepared = []
+    # Reserve before generating any formula; save each even if subsequent overlap fails.
+    for family in cfg['families']:
+        for seed in cfg['seeds']:
+            formula = generate(family, cfg['n'], cfg['ratio'], seed)
+            data = formula.dimacs().encode()
+            instance = digest(data)
+            # Duplicate bytes have the same filename; preserve the occurrence in memory.
+            if not (instances / (instance + '.cnf')).exists():
+                write_new(instances / (instance + '.cnf'), data)
+            prepared.append((family, seed, formula, data, instance))
+    check_overlap((x[3] for x in prepared), prior)
+    fields = ['family', 'seed', 'instance_sha256', 'repeat', 'candidate', 'oracle_count',
+              'status', 'count', 'validation', 'reason', 'error', 'nodes', 'elapsed_seconds',
+              'wall_seconds', 'peak_rss_kib', 'algorithm', 'cache_entries', 'cache_hits',
+              'component_splits', 'unit_assignments']
+    policies = {'control': None, 'component': winner['weights']}
+    with (out / 'runs.jsonl').open('x', encoding='utf-8') as log, (out / 'runs.csv').open('x', encoding='utf-8', newline='') as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=fields, extrasaction='raise')
+        writer.writeheader()
+        csvfile.flush()
+        os.fsync(csvfile.fileno())
+        _fsync_dir(out)
+        for index, (family, seed, formula, _, instance) in enumerate(prepared):
+            expected = oracle(formula)
+            for repeat in range(cfg['repeats']):
+                names = list(policies)
+                offset = (index + repeat) % 2
+                for name in names[offset:] + names[:offset]:
+                    try:
+                        r = executor(formula, policies[name], cfg)
+                        if r.get('status') not in ('exact', 'unknown', 'error'):
+                            raise ValueError('invalid worker status')
+                        if r['status'] != 'exact' and r.get('count') is not None:
+                            raise ValueError('non-exact worker returned a count')
+                    except Exception as exc:
+                        r = {'status': 'error', 'count': None, 'error': type(exc).__name__ + ': ' + str(exc)}
+                    row = {'family': family, 'seed': seed, 'instance_sha256': instance,
+                           'repeat': repeat, 'candidate': name, 'oracle_count': expected, **r}
+                    row['validation'] = ('oracle_pass' if r.get('count') == expected else 'oracle_fail') if r['status'] == 'exact' else 'not_exact'
+                    durable_line(log, json.dumps(row, sort_keys=True) + '\n')
+                    writer.writerow(row)
+                    csvfile.flush()
+                    os.fsync(csvfile.fileno())
+                    rows.append(row)
+                    if row['validation'] == 'oracle_fail' or row['status'] == 'error':
+                        raise RuntimeError('correctness or worker failure; split consumed and raw evidence preserved')
+    summary = summarize(rows, cfg)
+    write_new(out / 'summary.json', (json.dumps(summary, indent=2, sort_keys=True) + '\n').encode())
+    artifacts = {str(p.relative_to(out)): digest(p.read_bytes()) for p in out.rglob('*') if p.is_file()}
+    complete = {'status': 'complete', 'runs': len(rows), 'instances': len(prepared),
+                'artifact_sha256': artifacts}
+    write_new(out / 'complete.json', (json.dumps(complete, indent=2, sort_keys=True) + '\n').encode())
+    return complete
 
 
 def main():
-    # Guard 1: Verify train winner and frozen source tree
-    winner = verify_train_freeze(ROOT)
-    chosen_candidate = winner['candidate']
-    chosen_weights = winner['weights']
-
-    # Guard 2: Verify holdout configuration and preregistration bytes
-    raw_config = CONFIG.read_bytes()
-    if sha(raw_config) != CONFIG_SHA256 or sha(PREREG.read_bytes()) != PREREG_SHA256:
-        raise ValueError('holdout configuration or preregistration differs from frozen protocol')
-    cfg = json.loads(raw_config)
-    if cfg['split'] != 'holdout':
-        raise ValueError('only split="holdout" is permitted')
-    if chosen_candidate not in cfg['candidates']:
-        raise ValueError(f'frozen train winner {chosen_candidate} not in candidates')
-    if cfg['candidates'][chosen_candidate] != chosen_weights:
-        raise ValueError('candidate weights do not match frozen train winner')
-    for p in cfg['candidates'].values():
-        validate_policy(p)
-
-    # Guard 3: Atomic one-shot reservation
-    reserve_once(RESERVATION, PREREG_SHA256)
-
-    # Guard 4: Collect prior instances and verify zero content overlap
-    prior = prior_instance_hashes(ROOT / 'evidence')
-
-    # Guard 5: Fail-closed output directory creation
-    OUT.mkdir(parents=True, exist_ok=False)
-    (OUT / 'instances').mkdir()
-    (OUT / 'config.json').write_bytes(raw_config)
-
-    source = [
-        ROOT / 'sat_frontier/core.py',
-        ROOT / 'sat_frontier/generate.py',
-        ROOT / 'sat_frontier/policy_train.py',
-        ROOT / 'sat_frontier/holdout_guard.py',
-        Path(__file__),
-        PREREG,
-        CONFIG,
-    ]
-    source_hashes = {p.relative_to(ROOT).as_posix(): sha(p.read_bytes()) for p in source}
-
-    git_path = shutil.which('git')
-    git_rev = None
-    git_dirty = []
-    if git_path:
-        git_rev = subprocess.run([git_path, 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-        git_dirty = subprocess.run([git_path, 'status', '--short'], cwd=ROOT, capture_output=True, text=True).stdout.splitlines()
-
-    meta = {
-        'status': 'running',
-        'split': 'holdout',
-        'source_sha256': source_hashes,
-        'git_revision': git_rev,
-        'git_status_before': git_dirty,
-        'python': sys.version,
-        'platform': platform.platform(),
-        'execution': 'sequential spawned CPU workers; no warm-up; GPU not used',
-        'timing': 'elapsed_seconds excludes spawn; wall_seconds includes spawn and join',
-    }
-    (OUT / 'manifest.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n')
-
-    # Pre-generate and check all instances for duplicates and overlap
-    generated_instances = {}
-    instance_bytes_list = []
-    for family in cfg['families']:
-        for seed in cfg['seeds']:
-            f = generate(family, cfg['n'], cfg['ratio'], seed)
-            data = f.dimacs().encode()
-            digest = sha(data)
-            generated_instances[(family, seed)] = (f, data, digest)
-            instance_bytes_list.append(data)
-
-    # Verifies zero overlap with prior evidence and uniqueness among holdout instances
-    check_overlap(instance_bytes_list, prior)
-
-    policies = {'control': None, **cfg['candidates']}
-    rows = []
-    seen = set()
-
-    with (OUT / 'runs.jsonl').open('x') as log:
-        for fi, family in enumerate(cfg['families']):
-            for si, seed in enumerate(cfg['seeds']):
-                f, data, instance = generated_instances[(family, seed)]
-                if instance in seen:
-                    raise ValueError('duplicate instance encountered')
-                seen.add(instance)
-                (OUT / 'instances' / (instance + '.cnf')).write_bytes(data)
-                expected = oracle(f)
-
-                for repeat in range(cfg['repeats']):
-                    names = list(policies)
-                    offset = (fi + si + repeat) % len(names)
-                    for name in names[offset:] + names[:offset]:
-                        r = isolated(f, policies[name], cfg)
-                        row = {
-                            'family': family,
-                            'seed': seed,
-                            'instance_sha256': instance,
-                            'repeat': repeat,
-                            'candidate': name,
-                            'oracle_count': expected,
-                            **r,
-                        }
-                        row['validation'] = (
-                            ('oracle_pass' if r['count'] == expected else 'oracle_fail')
-                            if r['status'] == 'exact'
-                            else 'not_exact'
-                        )
-                        log.write(json.dumps(row, sort_keys=True) + '\n')
-                        log.flush()
-                        rows.append(row)
-                        if row['validation'] == 'oracle_fail' or row['status'] == 'error':
-                            raise RuntimeError(f'correctness failure in holdout run: {row}')
-
-    fields = sorted(set().union(*(r.keys() for r in rows)))
-    with (OUT / 'runs.csv').open('x', newline='') as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-
-    summary = summarize(rows, cfg)
-    (OUT / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')
-
-    artifact_hashes = {
-        p.relative_to(OUT).as_posix(): sha(p.read_bytes())
-        for p in sorted(OUT.rglob('*'))
-        if p.is_file() and p.name != 'manifest.json'
-    }
-    meta.update(
-        status='complete',
-        runs=len(rows),
-        instances=len(seen),
-        exact=sum(r['status'] == 'exact' for r in rows),
-        unknown=sum(r['status'] == 'unknown' for r in rows),
-        artifact_sha256=artifact_hashes,
-    )
-    (OUT / 'manifest.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n')
-    print(json.dumps({'runs': len(rows), 'exact': meta['exact'], 'unknown': meta['unknown'], 'evidence': str(OUT)}))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--prereg-commit', required=True)
+    args = parser.parse_args()
+    cfg, winner, prior, prereg_hash = preflight(ROOT, args.prereg_commit)
+    reserve_once(OUT, prereg_hash)
+    result = run_reserved(OUT, cfg, winner, prior, args.prereg_commit, prereg_hash)
+    print(json.dumps({'status': result['status'], 'runs': result['runs'], 'instances': result['instances']}))
 
 
 if __name__ == '__main__':
